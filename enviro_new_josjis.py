@@ -2,8 +2,9 @@
 """Raspberry Pi Environment Monitoring + Robust Enviro Monitor Ingest + PWM Control.
 
 Membaca sensor (SPS30, MiCS-4514, MQ-136, MG-811, SHT41, BMP280) via I2C Bus 3,
+mengkalibrasi MQ-136 (SO2) dan MG-811 (CO2) dari Voltage ke PPM, 
 menyimpannya ke CSV, menaruhnya di antrean offline-first untuk dikirim ke API,
-dan mengontrol PWM pada GPIO 5 secara non-blocking.
+serta mengontrol PWM pada GPIO 5 secara non-blocking.
 """
 
 from __future__ import annotations
@@ -69,15 +70,24 @@ BMP280_ADDRESS = 0x76
 LOG_FILE = "environment_monitoring.csv"
 
 # MiCS-4514
-MICS_WARMUP_SECONDS = 10  # Ubah ke 180 untuk produksi
+MICS_WARMUP_SECONDS = 10  # Ubah ke 180 detik jika untuk produksi lapangan
 MICS_CALIBRATION_SAMPLES = 10
 ADS_GAIN = 1
 
-# MG-811 (CO2) Rough Calibration
-MG811_V400 = 2.6    # Tegangan output saat terpapar udara bersih (400 ppm)
-MG811_DELTA = 0.26  # Penurunan tegangan (V) per dekade log10 konsentrasi gas
+# --- KALIBRASI MG-811 (CO2) ---
+# Sifat: Semakin tinggi CO2, tegangan semakin TURUN
+MG811_V400 = 2.6    # Tegangan (Volt) di udara bersih (CO2 ~400 ppm). Sesuaikan dengan multitester!
+MG811_DELTA = 0.26  # Penurunan tegangan per dekade konsentrasi gas
 
-# PWM GPIO
+# --- KALIBRASI MQ-136 (SO2) ---
+# Sifat: Semakin tinggi SO2, tegangan semakin NAIK (karena resistansi Rs turun)
+MQ136_VC = 5.0      # Tegangan input modul sensor (Biasanya 5V)
+MQ136_RL = 20.0     # Nilai resistor Load (RL) pada modul dalam kOhm (Standar 20kOhm)
+MQ136_R0 = 42.0     # Resistansi sensor (Rs) di udara bersih dalam kOhm. Sesuaikan nilai ini saat kalibrasi!
+MQ136_A  = 40.44    # Konstanta pengali datasheet untuk SO2
+MQ136_B  = -1.086   # Eksponen pembagi datasheet untuk SO2
+
+# --- PWM GPIO ---
 PWM_PIN = 5
 PWM_FREQ = 1000
 PWM_CYCLE_TIME = 10.0 # 10 detik nyala, 10 detik mati
@@ -105,7 +115,7 @@ CSV_HEADER = [
     "pm1_0", "pm2_5", "pm4_0", "pm10_0", "nc0_5", "nc1_0", "nc2_5", "nc4_0", "nc10_0", "typical_particle_size",
     "mics_ox_adc", "mics_red_adc", "mics_power", "mics_ratio_ox", "mics_ratio_red",
     "co_ppm", "ch4_ppm", "ethanol_ppm", "h2_ppm", "nh3_ppm", "no2_ppm",
-    "mq136_raw", "mq136_voltage",
+    "mq136_raw", "mq136_voltage", "so2_ppm",
     "mg811_raw", "mg811_voltage", "co2_ppm",
     "sht41_temperature", "sht41_humidity",
     "bmp280_temperature", "bmp280_pressure", "bmp280_altitude"
@@ -369,9 +379,24 @@ def read_sensors() -> Dict[str, Any]:
                          "h2_ppm": min(h2, 1000), "nh3_ppm": min(nh3, 500), "no2_ppm": min(no2, 10)})
         except Exception: pass
 
-    # MQ136 (H2S)
+    # MQ136 (SO2)
     if mq136:
-        try: data.update({"mq136_raw": mq136.value, "mq136_voltage": mq136.voltage})
+        try: 
+            raw_val = mq136.value
+            volt = mq136.voltage
+            so2_ppm = 0.0
+            
+            # Mencegah division by zero jika volt sangat kecil
+            if volt > 0.01:
+                # Menghitung Rs (Sensor Resistance)
+                rs = MQ136_RL * (MQ136_VC - volt) / volt
+                # Rasio Rs/R0
+                ratio = rs / MQ136_R0
+                # Formula PPM dari kurva datasheet
+                if ratio > 0:
+                    so2_ppm = MQ136_A * math.pow(ratio, MQ136_B)
+                    
+            data.update({"mq136_raw": raw_val, "mq136_voltage": volt, "so2_ppm": so2_ppm})
         except Exception: pass
 
     # MG811 (CO2)
@@ -379,6 +404,8 @@ def read_sensors() -> Dict[str, Any]:
         try:
             raw_val = mg811.value
             volt = mg811.voltage
+            # Semakin gas naik, voltage semakin turun.
+            # Menggunakan math.pow 10 untuk kebalikan kurva logaritmik sensor
             calc_v = min(volt, MG811_V400)
             co2_ppm = 400.0 * math.pow(10, (MG811_V400 - calc_v) / MG811_DELTA)
             data.update({"mg811_raw": raw_val, "mg811_voltage": volt, "co2_ppm": co2_ppm})
@@ -462,10 +489,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     pwm_last_switch = time.monotonic()
 
     try:
-        # Loop kecil yang berputar sangat cepat (100ms) untuk mengurus dua timeline berbeda: 
-        # 1. Timeline PWM (setiap 10 detik switch status)
-        # 2. Timeline Sensor (setiap ENVIRO_INTERVAL dikirim ke server)
-        
         last_sensor_read = 0.0
 
         while not stopping["value"]:
@@ -492,8 +515,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 raw["timestamp"] = datetime.now().isoformat(timespec="seconds")
                 
                 co_ppm_str = f"{raw['co_ppm']:.1f}" if raw.get("co_ppm") is not None else "None"
+                so2_ppm_str = f"{raw['so2_ppm']:.1f}" if raw.get("so2_ppm") is not None else "None"
                 co2_ppm_str = f"{raw['co2_ppm']:.1f}" if raw.get("co2_ppm") is not None else "None"
-                mg811_v_str = f"{raw['mg811_voltage']:.2f}" if raw.get("mg811_voltage") is not None else "None"
 
                 print("\n" + "=" * 65)
                 print("          ENVIRONMENT MONITORING SYSTEM")
@@ -501,8 +524,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"Timestamp: {raw['timestamp']}")
                 print(f"SPS30  -> PM2.5: {raw['pm2_5']} | PM10: {raw['pm10_0']}")
                 print(f"MiCS   -> CO: {co_ppm_str} ppm | NO2: {raw['no2_ppm']} ppm")
-                print(f"MQ-136 -> Voltage: {raw['mq136_voltage']} V")
-                print(f"MG-811 -> CO2: {co2_ppm_str} ppm | Volt: {mg811_v_str} V")
+                print(f"MQ-136 -> SO2: {so2_ppm_str} ppm | Volt: {raw['mq136_voltage']} V")
+                print(f"MG-811 -> CO2: {co2_ppm_str} ppm | Volt: {raw['mg811_voltage']} V")
                 print(f"SHT41  -> {raw['sht41_temperature']} C | {raw['sht41_humidity']} %")
                 print(f"BMP280 -> {raw['bmp280_pressure']} hPa")
                 print(f"PWM    -> {'ON (40%)' if pwm_active else 'OFF (0%)'}")
@@ -521,15 +544,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "co": raw.get("co_ppm"), "ch4": raw.get("ch4_ppm"),
                         "c2h5oh": raw.get("ethanol_ppm"), "h2": raw.get("h2_ppm"),
                         "nh3": raw.get("nh3_ppm"), "no2": raw.get("no2_ppm"),
-                        "co2": raw.get("co2_ppm")
+                        "co2": raw.get("co2_ppm"),
+                        "so2": raw.get("so2_ppm") # Mengirimkan SO2 dalam bentuk PPM ke Dashboard
                     },
                     sps30={
                         "pm1": raw.get("pm1_0"), "pm25": raw.get("pm2_5"),
                         "pm4": raw.get("pm4_0"), "pm10": raw.get("pm10_0")
                     },
                     extra={
-                        "h2s_raw": raw.get("mq136_raw"),
-                        "h2s_voltage": raw.get("mq136_voltage"),
+                        "so2_raw": raw.get("mq136_raw"),
+                        "so2_voltage": raw.get("mq136_voltage"), # Tetap diikutkan untuk menjaga kompatibilitas web lama
                         "mg811_raw": raw.get("mg811_raw"),
                         "mg811_voltage": raw.get("mg811_voltage"),
                         "temp_sht": raw.get("sht41_temperature"),
@@ -559,7 +583,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 next_attempt = now + backoff
                                 LOG.warning("Gagal kirim: %s — coba lagi dalam %.0fs", exc, backoff)
             
-            # Loop delay singkat agar tidak memonopoli CPU, sambil tetap responsif mengcek timer PWM
+            # Loop delay singkat agar tidak memonopoli CPU
             time.sleep(0.1)
 
     except Exception as e:
