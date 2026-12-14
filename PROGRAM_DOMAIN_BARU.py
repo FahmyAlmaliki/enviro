@@ -670,17 +670,69 @@ def initialize_sensors():
 # ============================================================
 # SENSOR READING LOGIC
 # ============================================================
+SPS30_READY_TIMEOUT = 1.5     # detik menunggu data baru (SPS30 update tiap 1 dtk)
+SPS30_RESTART_AFTER = 5       # restart pengukuran setelah N kali gagal beruntun
+sps30_fail_count = 0
+sps30_stats = {"ok": 0, "not_ready": 0, "error": 0, "restart": 0}
+
+
+def _sps30_restart() -> None:
+    """Hentikan lalu mulai ulang pengukuran SPS30 (pemulihan otomatis)."""
+    sps30_stats["restart"] += 1
+    LOG.warning("SPS30: %d kali gagal beruntun -> restart pengukuran", SPS30_RESTART_AFTER)
+    try:
+        sps30.stop_measurement()
+    except Exception:
+        pass
+    time.sleep(0.2)
+    try:
+        sps30.start_measurement(OutputFormat.OUTPUT_FORMAT_FLOAT)
+    except Exception as e:
+        LOG.error("SPS30: gagal restart: %s", e)
+
+
+def read_sps30() -> Dict[str, Any]:
+    global sps30_fail_count
+    reason = None
+    try:
+        # Data baru muncul tiap ~1 detik. Kalau belum siap, tunggu sebentar
+        # daripada langsung menyerah (ini penyebab utama nilai None).
+        deadline = time.monotonic() + SPS30_READY_TIMEOUT
+        ready = bool(sps30.read_data_ready_flag())
+        while not ready and time.monotonic() < deadline:
+            time.sleep(0.1)
+            ready = bool(sps30.read_data_ready_flag())
+
+        if ready:
+            v = sps30.read_measurement_values_float()
+            sps30_fail_count = 0
+            sps30_stats["ok"] += 1
+            return {"pm1_0": v[0], "pm2_5": v[1], "pm4_0": v[2], "pm10_0": v[3], "nc0_5": v[4],
+                    "nc1_0": v[5], "nc2_5": v[6], "nc4_0": v[7], "nc10_0": v[8],
+                    "typical_particle_size": v[9]}
+        reason = f"data belum siap setelah {SPS30_READY_TIMEOUT:.1f} dtk"
+        sps30_stats["not_ready"] += 1
+    except Exception as e:
+        # Biasanya error I2C: CRC salah / NACK / Remote I/O error
+        reason = f"error I2C: {type(e).__name__}: {e}"
+        sps30_stats["error"] += 1
+
+    sps30_fail_count += 1
+    LOG.warning("SPS30 gagal dibaca (%s) | total ok=%d belum-siap=%d error=%d restart=%d",
+                reason, sps30_stats["ok"], sps30_stats["not_ready"],
+                sps30_stats["error"], sps30_stats["restart"])
+    if sps30_fail_count >= SPS30_RESTART_AFTER:
+        sps30_fail_count = 0
+        _sps30_restart()
+    return {}
+
+
 def read_sensors() -> Dict[str, Any]:
     data = {k: None for k in CSV_HEADER}
 
     # SPS30
     if sps30:
-        try:
-            if sps30.read_data_ready_flag():
-                v = sps30.read_measurement_values_float()
-                data.update({"pm1_0": v[0], "pm2_5": v[1], "pm4_0": v[2], "pm10_0": v[3], "nc0_5": v[4], "nc1_0": v[5], "nc2_5": v[6], "nc4_0": v[7], "nc10_0": v[8], "typical_particle_size": v[9]})
-        except Exception:
-            pass
+        data.update(read_sps30())
 
     # MiCS-4514
     if mics_ready and smbus:
@@ -920,12 +972,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print("          ENVIRONMENT MONITORING SYSTEM")
                 print("=" * 65)
                 print(f"Timestamp: {raw['timestamp']}")
-                print(f"SPS30  -> PM2.5: {raw['pm2_5']} | PM10: {raw['pm10_0']}")
-                print(f"MiCS   -> CO: {fmt(raw['co_ppm'])} ppm | NO2: {raw['no2_ppm']} ppm")
-                print(f"MQ-136 -> SO2: {fmt(raw['so2_ppm'])} ppm | Volt: {raw['mq136_voltage']} V")
-                print(f"MG-811 -> CO2: {fmt(raw['co2_ppm'])} ppm | Volt: {raw['mg811_voltage']} V")
-                print(f"SHT41  -> {raw['sht41_temperature']} C | {raw['sht41_humidity']} %")
-                print(f"BMP280 -> {raw['bmp280_pressure']} hPa")
+                print(f"SPS30  -> PM2.5: {fmt(raw['pm2_5'], 2)} | PM10: {fmt(raw['pm10_0'], 2)} ug/m3")
+                print(f"MiCS   -> CO: {fmt(raw['co_ppm'])} ppm | NO2: {fmt(raw['no2_ppm'], 2)} ppm")
+                print(f"MQ-136 -> SO2: {fmt(raw['so2_ppm'])} ppm | Volt: {fmt(raw['mq136_voltage'], 3)} V")
+                print(f"MG-811 -> CO2: {fmt(raw['co2_ppm'])} ppm | Volt: {fmt(raw['mg811_voltage'], 3)} V")
+                print(f"SHT41  -> {fmt(raw['sht41_temperature'], 2)} C | {fmt(raw['sht41_humidity'], 1)} %")
+                print(f"BMP280 -> {fmt(raw['bmp280_pressure'], 2)} hPa | {fmt(raw['bmp280_temperature'], 2)} C")
                 print(f"PWM    -> {'ON (%d%%)' % PWM_ON_DUTY if pwm_active else 'OFF (0%)'}")
                 if outbox is not None:
                     status = uploader.status_text() if uploader else "nonaktif (API key kosong)"
