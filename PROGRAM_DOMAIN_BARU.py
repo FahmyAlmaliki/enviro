@@ -106,7 +106,7 @@ MQ136_B = -1.086    # Eksponen pembagi datasheet untuk SO2
 # --- PWM GPIO (KIPAS) ---
 PWM_PIN = 5
 PWM_FREQ = 5000
-PWM_ON_DUTY = 100      # Kipas selalu ON dengan duty cycle 70%
+PWM_ON_DUTY = 85      # Kipas selalu ON dengan duty cycle 70%
 
 LOG = logging.getLogger("enviro-pi")
 
