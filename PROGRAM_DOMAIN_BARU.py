@@ -3,7 +3,7 @@
 
 Membaca sensor (SPS30, MiCS-4514, MQ-136, MG-811, SHT41, BMP280) via I2C Bus 3,
 mengkalibrasi MQ-136 (SO2) dan MG-811 (CO2) dari Voltage ke PPM,
-menyalakan kipas (PWM GPIO 5) 100% terus-menerus, dan mengirim data ke
+menyalakan kipas (PWM GPIO 5) dengan siklus ON 10 dtk / OFF 0,5 dtk, dan mengirim data ke
 https://enviro.ws2iotub.my.id/enviro/api/ingest.
 
 Alur data (store-and-forward):
@@ -106,7 +106,11 @@ MQ136_B = -1.086    # Eksponen pembagi datasheet untuk SO2
 # --- PWM GPIO (KIPAS) ---
 PWM_PIN = 5
 PWM_FREQ = 3000
-PWM_ON_DUTY = 60      # Kipas selalu ON dengan duty cycle 100%
+PWM_ON_DUTY = 60      # Duty cycle kipas saat ON (persen)
+
+# Siklus kipas: ON selama FAN_ON_SECONDS, lalu OFF sebentar FAN_OFF_SECONDS, ulangi
+FAN_ON_SECONDS = 10.0
+FAN_OFF_SECONDS = 0.5
 
 LOG = logging.getLogger("enviro-pi")
 
@@ -147,6 +151,7 @@ mics_r0_ox = None
 mics_r0_red = None
 
 pwm = None
+fan_cycler = None
 
 CSV_HEADER = [
     "timestamp",
@@ -566,14 +571,51 @@ class Uploader(threading.Thread):
 # ============================================================
 # HARDWARE INITIALIZATION
 # ============================================================
+class FanCycler(threading.Thread):
+    """Thread kipas: ON selama FAN_ON_SECONDS, OFF sebentar FAN_OFF_SECONDS, ulangi.
+
+    Berjalan terpisah dari loop sensor, jadi jeda OFF tetap tepat 0,5 detik
+    walaupun pembacaan sensor sedang lama. Tidak menulis log tiap siklus
+    supaya journal (dan HMI) tidak penuh.
+    """
+
+    def __init__(self, device, duty_percent: int) -> None:
+        super().__init__(name="fan-cycler", daemon=True)
+        self.device = device
+        self.on_value = duty_percent / 100.0
+        self.cycles = 0
+        self._stop_event = threading.Event()
+
+    def run(self) -> None:
+        # wait() mengembalikan True jika stop diminta -> keluar dari loop
+        while not self._stop_event.wait(FAN_ON_SECONDS):
+            try:
+                self.device.value = 0.0                      # OFF sebentar
+                if self._stop_event.wait(FAN_OFF_SECONDS):
+                    break
+                self.device.value = self.on_value            # ON lagi
+                self.cycles += 1
+            except Exception as e:
+                LOG.warning("Kipas: gagal menjalankan siklus: %s", e)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self.is_alive():
+            self.join(timeout=2)
+
+
 def initialize_pwm():
-    """Nyalakan kipas sekali di awal, lalu biarkan ON terus sampai program berhenti."""
-    global pwm
+    """Nyalakan kipas, lalu jalankan siklus ON 10 dtk / OFF 0,5 dtk di thread terpisah."""
+    global pwm, fan_cycler
     LOG.info("Inisialisasi PWM pada GPIO %d (%d Hz)", PWM_PIN, PWM_FREQ)
     try:
         pwm = PWMOutputDevice(PWM_PIN, frequency=PWM_FREQ)
         pwm.value = PWM_ON_DUTY / 100.0
         LOG.info("PWM GPIO %d: ON (%d%%)", PWM_PIN, PWM_ON_DUTY)
+        fan_cycler = FanCycler(pwm, PWM_ON_DUTY)
+        fan_cycler.start()
+        LOG.info("Siklus kipas: ON %.1f dtk, OFF %.1f dtk, berulang",
+                 FAN_ON_SECONDS, FAN_OFF_SECONDS)
     except Exception as e:
         LOG.error("Gagal inisialisasi PWM: %s", e)
         pwm = None
@@ -846,6 +888,8 @@ def fmt(value: Any, digits: int = 1) -> str:
 # ============================================================
 def cleanup():
     LOG.info("Cleaning up hardware...")
+    if fan_cycler:
+        fan_cycler.stop()  # hentikan siklus dulu supaya kipas tidak dinyalakan lagi
     if pwm:
         try:
             pwm.off()
@@ -968,7 +1012,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"MG-811 -> CO2: {fmt(raw['co2_ppm'])} ppm | Volt: {fmt(raw['mg811_voltage'], 3)} V")
                 print(f"SHT41  -> {fmt(raw['sht41_temperature'], 2)} C | {fmt(raw['sht41_humidity'], 1)} %")
                 print(f"BMP280 -> {fmt(raw['bmp280_pressure'], 2)} hPa | {fmt(raw['bmp280_temperature'], 2)} C")
-                print(f"PWM    -> {'ON (%d%%)' % PWM_ON_DUTY if pwm_active else 'OFF (0%)'}")
+                print(f"PWM    -> {'ON (%d%%)' % PWM_ON_DUTY if pwm_active else 'OFF (0%)'}"
+                      f" | siklus OFF {FAN_OFF_SECONDS:g} dtk tiap {FAN_ON_SECONDS:g} dtk")
                 if outbox is not None:
                     status = uploader.status_text() if uploader else "nonaktif (API key kosong)"
                     print(f"API    -> {status} | antrean lokal: {outbox.count()} data")
