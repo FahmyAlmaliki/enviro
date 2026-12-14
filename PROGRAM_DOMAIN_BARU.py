@@ -3,7 +3,7 @@
 
 Membaca sensor (SPS30, MiCS-4514, MQ-136, MG-811, SHT41, BMP280) via I2C Bus 3,
 mengkalibrasi MQ-136 (SO2) dan MG-811 (CO2) dari Voltage ke PPM,
-mengontrol PWM kipas pada GPIO 5 secara non-blocking, dan mengirim data ke
+menyalakan kipas (PWM GPIO 5) 100% terus-menerus, dan mengirim data ke
 https://enviro.ws2iotub.my.id/enviro/api/ingest.
 
 Alur data (store-and-forward):
@@ -106,8 +106,7 @@ MQ136_B = -1.086    # Eksponen pembagi datasheet untuk SO2
 # --- PWM GPIO (KIPAS) ---
 PWM_PIN = 5
 PWM_FREQ = 1000
-PWM_CYCLE_TIME = 10.0  # 10 detik nyala, 10 detik mati
-PWM_ON_DUTY = 40       # Persen duty cycle saat nyala
+PWM_ON_DUTY = 100      # Kipas selalu ON dengan duty cycle 100%
 
 LOG = logging.getLogger("enviro-pi")
 
@@ -568,12 +567,16 @@ class Uploader(threading.Thread):
 # HARDWARE INITIALIZATION
 # ============================================================
 def initialize_pwm():
+    """Nyalakan kipas sekali di awal, lalu biarkan ON terus sampai program berhenti."""
     global pwm
     LOG.info("Inisialisasi PWM pada GPIO %d (%d Hz)", PWM_PIN, PWM_FREQ)
     try:
         pwm = PWMOutputDevice(PWM_PIN, frequency=PWM_FREQ)
+        pwm.value = PWM_ON_DUTY / 100.0
+        LOG.info("PWM GPIO %d: ON (%d%%)", PWM_PIN, PWM_ON_DUTY)
     except Exception as e:
         LOG.error("Gagal inisialisasi PWM: %s", e)
+        pwm = None
 
 
 def initialize_i2c():
@@ -940,25 +943,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         LOG.info("Sistem Monitoring Berjalan. Device: %s | Interval Sensor: %ss",
                  args.device_id, args.interval)
 
-        # Variabel status PWM kipas
-        pwm_active = False
-        pwm_last_switch = time.monotonic()
+        # Status kipas: ON terus selama PWM berhasil diinisialisasi
+        pwm_active = pwm is not None
         last_sensor_read = 0.0
 
         while not stopping.is_set():
             now = time.monotonic()
-
-            # --- KONTROL PWM KIPAS (non-blocking) ---
-            if pwm and (now - pwm_last_switch >= PWM_CYCLE_TIME):
-                if pwm_active:
-                    pwm.value = 0.0
-                    pwm_active = False
-                    LOG.info("PWM GPIO %d: OFF (0%%)", PWM_PIN)
-                else:
-                    pwm.value = PWM_ON_DUTY / 100.0
-                    pwm_active = True
-                    LOG.info("PWM GPIO %d: ON (%d%%)", PWM_PIN, PWM_ON_DUTY)
-                pwm_last_switch = now
 
             # --- PEMBACAAN SENSOR ---
             if now - last_sensor_read >= args.interval:
